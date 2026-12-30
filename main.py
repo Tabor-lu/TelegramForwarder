@@ -215,7 +215,15 @@ async def register_bot_commands(bot):
         ),
         BotCommand(
             command='list_keyword',
-            description='列出所有关键字'
+            description='列出关键字（-a 同时看黑白名单）'
+        ),
+        BotCommand(
+            command='list_chat',
+            description='列出所有绑定的群/频道'
+        ),
+        BotCommand(
+            command='test_regex',
+            description='测试正则是否生效'
         ),
         BotCommand(
             command='remove_keyword',

@@ -1,5 +1,7 @@
 from handlers.button.button_helpers import *
 from utils.auto_delete import reply_and_delete
+from utils.common import format_keyword_item
+
 
 async def show_list(event, command, items, formatter, title, page=1):
     """显示分页列表"""
@@ -25,7 +27,7 @@ async def show_list(event, command, items, formatter, title, page=1):
     for i, item in enumerate(current_items):
         formatted_item = formatter(i + start + 1, item)
         # 如果是关键字列表，给关键字添加反引号
-        if command == 'keyword':
+        if command.startswith('keyword'):
             # 分割序号和关键字内容
             parts = formatted_item.split('. ', 1)
             if len(parts) == 2:
@@ -33,8 +35,8 @@ async def show_list(event, command, items, formatter, title, page=1):
                 content = parts[1]
                 # 如果是正则表达式，在关键字部分添加反引号
                 if ' (正则)' in content:
-                    keyword, regex_mark = content.split(' (正则)')
-                    formatted_item = f'{number}. `{keyword}` (正则)'
+                    keyword, regex_mark = content.split(' (正则)', 1)
+                    formatted_item = f'{number}. `{keyword}` (正则){regex_mark}'
                 else:
                     formatted_item = f'{number}. `{content}`'
         item_list.append(formatted_item)

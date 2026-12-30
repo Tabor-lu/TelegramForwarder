@@ -11,7 +11,8 @@ import logging
 import aiohttp
 from utils.constants import RSS_HOST, RSS_PORT
 from utils.auto_delete import respond_and_delete,reply_and_delete
-from utils.common import check_and_clean_chats
+from utils.common import check_and_clean_chats, scope_name, format_keyword_item
+from enums.enums import AddMode, ForwardMode
 from handlers.button.button_helpers import create_sync_rule_buttons,create_other_settings_buttons
 
 logger = logging.getLogger(__name__)
@@ -156,7 +157,7 @@ async def callback_page(event, rule_id, session, message, data):
 
     try:
         # 解析页码和命令
-        page_number, command = rule_id.split(':')
+        page_number, command = rule_id.split(':', 1)
         page = int(page_number)
 
         # 获取当前聊天和规则
@@ -178,18 +179,21 @@ async def callback_page(event, rule_id, session, message, data):
             ForwardRule.target_chat_id == current_chat_db.id
         ).first()
 
-        if command == 'keyword':
-            # 获取关键字列表
-            keywords = session.query(Keyword).filter(
-                Keyword.rule_id == rule.id
-            ).all()
+        if command.split(':')[0] == 'keyword':
+            # 与第一页使用同一套作用域与排序，避免翻页后序号错位
+            scope = command.split(':', 1)[1] if ':' in command else (
+                'blacklist' if rule.add_mode == AddMode.BLACKLIST else 'whitelist')
+            query = session.query(Keyword).filter(Keyword.rule_id == rule.id)
+            if scope != 'all':
+                query = query.filter(Keyword.is_blacklist == (scope == 'blacklist'))
+            keywords = query.order_by(Keyword.is_blacklist, Keyword.id).all()
 
             await show_list(
                 event,
-                'keyword',
+                f'keyword:{scope}',
                 keywords,
-                lambda i, kw: f'{i}. {kw.keyword}{" (正则)" if kw.is_regex else ""}',
-                f'关键字列表\n规则: 来自 {source_chat.name}',
+                lambda i, kw: format_keyword_item(i, kw, scope == 'all'),
+                f'关键字列表 ({scope_name(scope)})\n规则: 来自 {source_chat.name}',
                 page
             )
 
@@ -624,6 +628,45 @@ async def handle_callback(event):
         await event.answer('处理请求时出错，请检查日志')
 
 
+async def callback_choose_forward_mode(event, data_str, session, message, data):
+    """直接选择过滤模式，免得为了一种模式把循环按钮点四遍"""
+    try:
+        mode_value, rule_id = data_str.rsplit(':', 1)
+        rule = session.query(ForwardRule).get(int(rule_id))
+        if not rule:
+            await event.answer('规则不存在')
+            return
+
+        try:
+            new_value = ForwardMode(mode_value)
+        except ValueError:
+            await event.answer('未知的过滤模式')
+            return
+
+        config = {'display_name': '过滤模式', 'toggle_func': lambda current: new_value}
+        await update_rule_setting(event, rule_id, session, message, 'forward_mode', config, 'rule')
+    except Exception as e:
+        logger.error(f'选择过滤模式时出错: {str(e)}')
+        await event.answer('设置失败，请检查日志')
+
+
+async def callback_page_chat(event, page_str, session, message, data):
+    """绑定群列表翻页"""
+    from handlers.command_handlers import build_chat_list_text, build_paging_buttons
+    try:
+        page = max(1, int(page_str or 1))
+        text, total_pages, page = await build_chat_list_text(session, page)
+        await message.edit(
+            text,
+            buttons=build_paging_buttons('page_chat', page, total_pages),
+            parse_mode='html'
+        )
+        await event.answer()
+    except Exception as e:
+        logger.error(f'绑定群列表翻页出错: {str(e)}')
+        await event.answer('翻页失败')
+
+
 
 # 回调处理器字典
 CALLBACK_HANDLERS = {
@@ -638,6 +681,8 @@ CALLBACK_HANDLERS = {
     'select_delay_time': callback_select_delay_time,
     'delay_time_page': callback_delay_time_page,
     'page_rule': callback_page_rule,
+    'page_chat': callback_page_chat,
+    'choose_forward_mode': callback_choose_forward_mode,
     'close_settings': callback_close_settings,
     'set_sync_rule': callback_set_sync_rule,
     'toggle_rule_sync': callback_toggle_rule_sync,
