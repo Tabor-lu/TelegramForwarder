@@ -61,8 +61,17 @@ def clear_temp_dir():
 
 
 # 创建客户端
-user_client = TelegramClient('./sessions/user', api_id, api_hash)
-bot_client = TelegramClient('./sessions/bot', api_id, api_hash)
+# user_client = TelegramClient('./sessions/user', api_id, api_hash)
+# bot_client = TelegramClient('./sessions/bot', api_id, api_hash)
+
+# 代理配置（v2rayN 本地 socks 端口）
+import socks
+proxy = (socks.SOCKS5, '127.0.0.1', 10808)
+
+# 创建客户端
+user_client = TelegramClient('./sessions/user', api_id, api_hash, proxy=proxy)
+bot_client = TelegramClient('./sessions/bot', api_id, api_hash, proxy=proxy)
+#print('>>> proxy =', proxy, '| user_client proxy =', user_client._proxy)
 
 # 初始化数据库
 engine = init_db()
