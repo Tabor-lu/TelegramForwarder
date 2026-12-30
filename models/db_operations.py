@@ -253,6 +253,7 @@ class DBOperations:
                 existing_keyword = session.query(Keyword).filter(
                     Keyword.rule_id == rule_id,
                     Keyword.keyword == keyword,
+                    Keyword.is_regex == is_regex,
                     Keyword.is_blacklist == is_blacklist
                 ).first()
 
@@ -301,6 +302,7 @@ class DBOperations:
                         existing_keyword = session.query(Keyword).filter(
                             Keyword.rule_id == sync_rule_id,
                             Keyword.keyword == keyword,
+                            Keyword.is_regex == is_regex,
                             Keyword.is_blacklist == is_blacklist
                         ).first()
                         
@@ -328,27 +330,37 @@ class DBOperations:
         return success_count, duplicate_count
 
     async def get_keywords(self, session, rule_id, add_mode):
-        """获取规则的所有关键字
-        
+        """获取规则的关键字（按 id 排序，保证序号稳定）
+
         Args:
             session: 数据库会话
             rule_id: 规则ID
-            
+            add_mode: 'whitelist' / 'blacklist' / 'all'
+
         Returns:
             list: 关键字列表
         """
-        return session.query(Keyword).filter(
-            Keyword.rule_id == rule_id,
-            Keyword.is_blacklist == (add_mode == 'blacklist')
-        ).all()
+        query = session.query(Keyword).filter(Keyword.rule_id == rule_id)
+        if add_mode == 'all':
+            return query.order_by(Keyword.is_blacklist, Keyword.id).all()
+        return query.filter(
+            Keyword.is_blacklist == (add_mode != 'whitelist')
+        ).order_by(Keyword.id).all()
 
-    async def delete_keywords(self, session, rule_id, indices):
+    def resolve_scope(self, rule, add_mode=None):
+        """未显式指定作用域时沿用规则的 add_mode（保持旧行为）"""
+        if add_mode in ('all', 'whitelist', 'blacklist'):
+            return add_mode
+        return 'blacklist' if rule.add_mode == AddMode.BLACKLIST else 'whitelist'
+
+    async def delete_keywords(self, session, rule_id, indices, add_mode=None):
         """删除指定索引的关键字
         
         Args:
             session: 数据库会话
             rule_id: 规则ID
             indices: 要删除的索引列表（1-based）
+            add_mode: 序号所依据的列表作用域，None 表示沿用规则 add_mode
             
         Returns:
             tuple: (删除数量, 剩余关键字列表)
@@ -358,9 +370,10 @@ class DBOperations:
         if not rule:
             logger.error(f"规则ID {rule_id} 不存在")
             return 0, []
-            
+
+        scope = self.resolve_scope(rule, add_mode)
         # 获取当前规则的关键字
-        keywords = await self.get_keywords(session, rule_id, 'blacklist' if rule.add_mode == AddMode.BLACKLIST else 'whitelist')
+        keywords = await self.get_keywords(session, rule_id, scope)
         if not keywords:
             return 0, []
             
@@ -420,7 +433,7 @@ class DBOperations:
                 logger.info(f"同步删除规则 {sync_rule_id} 的关键字: 删除了 {sync_deleted} 个")
 
         await self.sync_to_server(session, rule_id)
-        return deleted_count, await self.get_keywords(session, rule_id, 'blacklist' if rule.add_mode == AddMode.BLACKLIST else 'whitelist')
+        return deleted_count, await self.get_keywords(session, rule_id, scope)
 
     async def add_replace_rules(self, session, rule_id, patterns, contents=None):
         """添加替换规则

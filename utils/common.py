@@ -381,6 +381,179 @@ def get_admin_list():
 
 
 
+# ==================== 关键字 / 正则 输入解析与校验 ====================
+
+# 从 Telegram 复制时常见的零宽字符，会让正则永远匹配不上
+ZERO_WIDTH_CHARS = '\u200b\u200c\u200d\u2060\ufeff\u00ad'
+
+# 支持成对包裹参数的引号（含中文引号）
+QUOTE_CLOSERS = {'"': '"', "'": "'", '“': '”', '「': '」', '『': '』'}
+QUOTE_OPENERS = set(QUOTE_CLOSERS)
+
+
+def clean_token(token):
+    """去掉零宽字符与首尾空白"""
+    if not token:
+        return ''
+    return token.strip(ZERO_WIDTH_CHARS + ' \t\r\n')
+
+
+def split_keyword_args(args_text):
+    """把命令参数拆成多个关键字/正则，规则：
+    1. 参数里有换行 -> 每行一个表达式（推荐写法，正则里的空格不会被拆错）
+    2. 一行/单行参数 -> 按空白拆分，但位于 token 开头的成对引号会作为包裹符，
+       引号内部不再按空白拆分，且 **反斜杠不会被吃掉**（不能直接用 shlex）
+    3. 落单的引号会被自动丢弃，不会进入正则本体
+    """
+    text = (args_text or '').strip(ZERO_WIDTH_CHARS + ' \t\r\n')
+    if not text:
+        return []
+
+    if '\n' in text:
+        raw = [line for line in text.splitlines() if clean_token(line)]
+    else:
+        raw, buf, quote = [], '', None
+        for ch in text:
+            if quote:
+                if ch == quote:
+                    quote = None          # 丢弃收尾引号
+                else:
+                    buf += ch
+                continue
+            if ch in QUOTE_OPENERS and not buf.strip():
+                quote = QUOTE_CLOSERS[ch]  # 只在 token 起始处认为是包裹引号，丢弃开引号
+                continue
+            if ch.isspace():
+                if buf:
+                    raw.append(buf)
+                    buf = ''
+                continue
+            buf += ch
+        if buf:
+            raw.append(buf)
+
+    result = []
+    for token in raw:
+        token = clean_token(token)
+        # 处理 "abc" / "abc（漏收尾引号） / 行内包裹
+        while len(token) >= 2 and token[0] in QUOTE_OPENERS:
+            closer = QUOTE_CLOSERS[token[0]]
+            if token[-1] in (closer, '"', "'"):
+                token = clean_token(token[1:-1])
+            elif token[0] in ('"', "'"):
+                token = clean_token(token[1:])
+            else:
+                break
+        if token:
+            result.append(token)
+    return result
+
+
+# 正则编译缓存：{pattern: compiled or None}，None 表示编译失败
+_PATTERN_CACHE = {}
+_PATTERN_ERRORS = {}
+
+
+def pattern_error_hint(pattern, err):
+    """把 Python re 的报错翻译成可操作的提示，重点覆盖 JS/Python 差异"""
+    low = (err or '').lower()
+    hints = []
+    if 'global flags not at the start' in low:
+        hints.append('Python 3.11+ 要求 (?i)(?s)(?m)(?x) 这类全局标志写在表达式最开头。'
+                     '开头若多了引号或空格就会报这个错，请去掉包裹的引号')
+    if 'unknown extension' in low or 'unrecognized' in low:
+        hints.append('不支持的标志写法，Python 用 (?is) 放在最前面，或用 (?i:子表达式) 只对局部生效')
+    if '(?<' in pattern and '(?P<' not in pattern:
+        hints.append('JS 的命名分组 (?<name>...) 在 Python 里要写成 (?P<name>...)')
+    if '\\p{' in pattern or '\\P{' in pattern:
+        hints.append('标准库 re 不支持 \\p{Han} 等 Unicode 属性类（那是 JS/PCRE 写法）；'
+                     '中文可用 [\\u4e00-\\u9fff]，或安装 regex 库')
+    if '(?<=' in pattern or '(?<!' in pattern:
+        hints.append('Python 的后视 (?<=...) / (?<!...) 要求各分支等长，太复杂请拆成多条规则')
+    if pattern != pattern.strip():
+        hints.append('首尾空格也会参与匹配，建议去掉多余空格')
+    if '\\b' in pattern and re.search(r'[\u4e00-\u9fff]', pattern):
+        hints.append('中文没有词边界，\\b 对汉字通常不生效，直接用字符类')
+    return ' | '.join(hints)
+
+
+def check_regex_pattern(pattern):
+    """校验单条正则，返回 (是否可用, 错误信息, 提示信息)"""
+    if not pattern:
+        return False, '正则为空', ''
+    try:
+        compiled = re.compile(pattern)
+    except re.error as e:
+        _PATTERN_CACHE[pattern] = None
+        _PATTERN_ERRORS[pattern] = str(e)
+        return False, str(e), pattern_error_hint(pattern, str(e))
+    _PATTERN_CACHE[pattern] = compiled
+    _PATTERN_ERRORS.pop(pattern, None)
+    return True, '', ''
+
+
+def validate_patterns(patterns):
+    """批量校验正则，返回 (合法列表, [(原始值, 错误, 提示), ...])"""
+    valid, invalid = [], []
+    for p in patterns:
+        ok, err, hint = check_regex_pattern(p)
+        if ok:
+            valid.append(p)
+        else:
+            invalid.append((p, err, hint))
+    return valid, invalid
+
+
+def get_compiled_pattern(pattern):
+    """取缓存的正则对象；编译失败返回 None 并记录错误"""
+    if pattern in _PATTERN_CACHE:
+        return _PATTERN_CACHE[pattern]
+    check_regex_pattern(pattern)
+    return _PATTERN_CACHE.get(pattern)
+
+
+def formats_invalid_reply(invalid):
+    """把校验失败的正则拼成给用户看的文本"""
+    if not invalid:
+        return ''
+    lines = ['\n⚠️ 以下正则无效，已跳过：']
+    for p, err, hint in invalid:
+        lines.append(f'「{p or "(空)"}」\n  错误: {err}')
+        if hint:
+            lines.append(f'  提示: {hint}')
+    return '\n'.join(lines)
+
+
+SCOPE_FLAGS = {
+    '-w': 'whitelist', '--w': 'whitelist', '--white': 'whitelist', '--whitelist': 'whitelist',
+    '-b': 'blacklist', '--b': 'blacklist', '--black': 'blacklist', '--blacklist': 'blacklist',
+    '-a': 'all', '--a': 'all', '--all': 'all',
+}
+
+
+def pop_scope_flag(args_text):
+    """取出参数开头的 -w / -b / -a 作用域标记，返回 (scope 或 None, 剩余参数)"""
+    text = (args_text or '').strip(ZERO_WIDTH_CHARS + ' \t')
+    if not text:
+        return None, text
+    first = re.split(r'[\s\n]', text, 1)[0]
+    scope = SCOPE_FLAGS.get(first.lower().strip('"“”「」\''))
+    if scope:
+        return scope, text[len(first):].strip()
+    return None, text
+
+
+def scope_name(scope):
+    return {'all': '全部（白+黑）', 'whitelist': '白名单', 'blacklist': '黑名单'}.get(scope, scope)
+
+
+def format_keyword_item(index, kw, with_scope=False):
+    """关键字列表的一行，with_scope=True 时额外标注白/黑名单（序号与删除命令保持一致）"""
+    mark = ' (正则)' if kw.is_regex else ''
+    tag = (' [黑]' if kw.is_blacklist else ' [白]') if with_scope else ''
+    return f'{index}. {kw.keyword}{mark}{tag}'.rstrip()
+
+
 async def check_keywords(rule, message_text, event = None):
     """
     检查消息是否匹配关键字规则
@@ -490,17 +663,24 @@ async def process_blacklist_mode(rule, message_text, reverse_whitelist):
 
 async def check_keyword_match(keyword, message_text):
     """检查单个关键词是否匹配"""
-    logger.info(f"检查关键字: {keyword.keyword} (正则: {keyword.is_regex})")
+    pattern = keyword.keyword or ''
+    text = message_text or ''
+    logger.debug(f"检查关键字: {pattern} (正则: {keyword.is_regex})")
     if keyword.is_regex:
-        try:
-            if re.search(keyword.keyword, message_text):
-                logger.info(f"正则匹配成功: {keyword.keyword}")
-                return True
-        except re.error:
-            logger.error(f"正则表达式错误: {keyword.keyword}")
+        compiled = get_compiled_pattern(pattern)
+        if compiled is None:
+            # 编译失败会静默放行，是"正则不生效"最常见的表现，日志里给出原因
+            logger.error(
+                f"正则表达式错误，已跳过该条: {pattern!r} -> {_PATTERN_ERRORS.get(pattern, '未知错误')}"
+                f" | {pattern_error_hint(pattern, _PATTERN_ERRORS.get(pattern, ''))}"
+            )
+            return False
+        if compiled.search(text):
+            logger.info(f"正则匹配成功: {pattern}")
+            return True
     else:
-        if keyword.keyword.lower() in message_text.lower():
-            logger.info(f"关键字匹配成功: {keyword.keyword}")
+        if pattern and pattern.lower() in text.lower():
+            logger.info(f"关键字匹配成功: {pattern}")
             return True
     return False
 

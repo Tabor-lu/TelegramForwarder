@@ -64,8 +64,8 @@ async def handle_command(client, event):
         'ar': lambda: handle_add_command(event, 'add_regex', parts),
         'replace': lambda: handle_replace_command(event, parts),
         'r': lambda: handle_replace_command(event, parts),
-        'list_keyword': lambda: handle_list_keyword_command(event),
-        'lk': lambda: handle_list_keyword_command(event),
+        'list_keyword': lambda: handle_list_keyword_command(event, parts),
+        'lk': lambda: handle_list_keyword_command(event, parts),
         'list_replace': lambda: handle_list_replace_command(event),
         'lrp': lambda: handle_list_replace_command(event),
         'remove_keyword': lambda: handle_remove_command(event, command, parts),
@@ -125,6 +125,10 @@ async def handle_command(client, event):
         'dr': lambda: handle_delete_rule_command(event, command, parts),
         'delete_rss_user': lambda: handle_delete_rss_user_command(event, command, parts),
         'dru': lambda: handle_delete_rss_user_command(event, command, parts),
+        'list_chat': lambda: handle_list_chat_command(event, command, parts),
+        'lc': lambda: handle_list_chat_command(event, command, parts),
+        'test_regex': lambda: handle_test_regex_command(event, command, parts),
+        'tr': lambda: handle_test_regex_command(event, command, parts),
     }
 
     # 执行对应的命令处理器

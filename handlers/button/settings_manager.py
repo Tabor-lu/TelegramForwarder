@@ -528,6 +528,21 @@ async def create_buttons(rule):
             )
         ])
 
+        # 过滤模式直接四选一（点上面的"过滤模式"仍能循环切换）
+        mode_short = {
+            ForwardMode.WHITELIST: '仅白名单',
+            ForwardMode.BLACKLIST: '仅黑名单',
+            ForwardMode.BLACKLIST_THEN_WHITELIST: '黑→白',
+            ForwardMode.WHITELIST_THEN_BLACKLIST: '白→黑',
+        }
+        buttons.append([
+            Button.inline(
+                f"{'✅' if rule.forward_mode == m else '▫️'}{short}",
+                f"choose_forward_mode:{m.value}:{rule.id}"
+            )
+            for m, short in mode_short.items()
+        ])
+
 
         if rule.use_bot:  # 只在使用机器人时显示这些设置
             buttons.append([

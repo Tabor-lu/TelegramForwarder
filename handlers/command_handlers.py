@@ -11,6 +11,7 @@ import traceback
 from sqlalchemy import inspect
 from version import VERSION, UPDATE_INFO
 import shlex
+import re
 import logging
 import os
 import aiohttp
@@ -332,28 +333,30 @@ async def handle_add_command(event, command, parts):
     _, args_text = message_text.split(None, 1)
     logger.info(f"分离出的参数部分: {args_text}")
 
-    keywords = []
-    if command in ['add', 'a']:
-        try:
-            # 使用 shlex 来正确处理带引号的参数
-            logger.info("开始使用 shlex 解析参数")
-            keywords = shlex.split(args_text)
-            logger.info(f"shlex 解析结果: {keywords}")
-        except ValueError as e:
-            logger.error(f"shlex 解析出错: {str(e)}")
-            # 处理未闭合的引号等错误
-            await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
-            await reply_and_delete(event,'参数格式错误：请确保引号正确配对')
-            return
+    is_regex = command == 'add_regex'
+    # 参数开头可用 -w/-b 指定写入白名单还是黑名单，不指定则沿用"当前关键字添加模式"
+    scope_flag, args_text = pop_scope_flag(args_text)
+    if scope_flag == 'all':
+        await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
+        await reply_and_delete(event,'添加关键字时 -a 无意义，请使用 -w(白名单) 或 -b(黑名单)')
+        return
+
+    # 统一的参数拆分：支持换行输入、成对引号包裹，且不吞掉反斜杠
+    raw_keywords = split_keyword_args(args_text)
+    invalid = []
+    if is_regex:
+        keywords, invalid = validate_patterns(raw_keywords)
+        logger.info(f"add_regex 校验结果: 合法 {len(keywords)} 条，非法 {len(invalid)} 条")
     else:
-        # add_regex 命令保持原样
-        keywords = parts[1:]
-        logger.info(f"add_regex 命令，使用原始参数: {keywords}")
+        keywords = raw_keywords
+    logger.info(f"解析出的关键字: {keywords}")
 
     if not keywords:
-        logger.warning("没有提供任何关键字")
+        logger.warning("没有提供任何有效关键字")
         await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
-        await reply_and_delete(event,'请提供至少一个关键字')
+        tip = formats_invalid_reply(invalid) if invalid else '请提供至少一个关键字'
+        usage = '' if invalid else f'\n用法: /{command} <关键字1> [关键字2] ...\n正则建议每行写一条：/{command} 换行\n{command} (?i)keyword'
+        await reply_and_delete(event, f'{tip}{usage}')
         return
 
     session = get_session()
@@ -365,30 +368,35 @@ async def handle_add_command(event, command, parts):
         rule, source_chat = rule_info
         logger.info(f"当前规则ID: {rule.id}, 源聊天: {source_chat.name}")
 
+        scope = scope_flag or ('blacklist' if rule.add_mode == AddMode.BLACKLIST else 'whitelist')
+
         # 使用 db_operations 添加关键字
         db_ops = await get_db_ops()
-        logger.info(f"准备添加关键字: {keywords}, is_regex={command == 'add_regex'}, is_blacklist={rule.add_mode == AddMode.BLACKLIST}")
+        logger.info(f"准备添加关键字: {keywords}, is_regex={is_regex}, is_blacklist={scope == 'blacklist'}")
         success_count, duplicate_count = await db_ops.add_keywords(
             session,
             rule.id,
             keywords,
-            is_regex=(command == 'add_regex'),
-            is_blacklist=(rule.add_mode == AddMode.BLACKLIST)
+            is_regex=is_regex,
+            is_blacklist=(scope == 'blacklist')
         )
         logger.info(f"添加结果: 成功={success_count}, 重复={duplicate_count}")
 
         session.commit()
 
         # 构建回复消息
-        keyword_type = "正则" if command == "add_regex" else "关键字"
+        keyword_type = "正则" if is_regex else "关键字"
         keywords_text = '\n'.join(f'- {k}' for k in keywords)
-        result_text = f'已添加 {success_count} 个{keyword_type}'
+        result_text = f'已添加 {success_count} 个{keyword_type}到{"白名单" if scope == "whitelist" else "黑名单"}'
         if duplicate_count > 0:
             result_text += f'\n跳过重复: {duplicate_count} 个'
+        result_text += formats_invalid_reply(invalid)
         result_text += f'\n关键字列表:\n{keywords_text}\n'
         result_text += f'当前规则: 来自 {source_chat.name}\n'
         mode_text = '白名单' if rule.add_mode == AddMode.WHITELIST else '黑名单'
         result_text += f'当前关键字添加模式: {mode_text}'
+        if is_regex:
+            result_text += '\n提示: 正则不要加引号，(?i)/(?s) 等标志必须写在最开头'
 
         logger.info(f"发送回复消息: {result_text}")
         await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
@@ -486,8 +494,15 @@ async def handle_replace_command(event, parts):
     finally:
         session.close()
 
-async def handle_list_keyword_command(event):
-    """处理 list_keyword 命令"""
+async def handle_list_keyword_command(event, parts=None):
+    """处理 list_keyword 命令
+
+    默认列出"当前关键字添加模式"对应的列表；
+    加 -a / --all 可同时列出白名单和黑名单（序号包含两个列表）。
+    """
+    arg = (parts[1] if parts and len(parts) > 1 else '')
+    scope_flag = SCOPE_FLAGS.get(arg.lower().strip('"\u201c\u201d'), arg.lower())
+
     session = get_session()
     try:
         rule_info = await get_current_rule(session, event)
@@ -496,17 +511,27 @@ async def handle_list_keyword_command(event):
 
         rule, source_chat = rule_info
 
-        # 使用 get_keywords 获取所有关键字
+        # 使用 get_keywords 获取关键字
         db_ops = await get_db_ops()
-        rule_mode = "blacklist" if rule.add_mode == AddMode.BLACKLIST else "whitelist"
-        keywords = await db_ops.get_keywords(session, rule.id, rule_mode)
+        rule_scope = "blacklist" if rule.add_mode == AddMode.BLACKLIST else "whitelist"
+        scope = scope_flag if scope_flag in ('all', 'whitelist', 'blacklist') else rule_scope
+
+        keywords = await db_ops.get_keywords(session, rule.id, scope)
+        white = [k for k in keywords if not k.is_blacklist] if scope == 'all' else []
+        black = [k for k in keywords if k.is_blacklist] if scope == 'all' else []
+
+        title = f'关键字列表 ({scope_name(scope)})'
+        if scope == 'all':
+            title += f'\n白名单 {len(white)} 条 / 黑名单 {len(black)} 条'
+            title += '\n按此序号删除请用: /remove_keyword_by_id -a <序号>'
+        title += f'\n规则: 来自 {source_chat.name}'
 
         await show_list(
             event,
-            'keyword',
+            f'keyword:{scope}',
             keywords,
-            lambda i, kw: f'{i}. {kw.keyword}{" (正则)" if kw.is_regex else ""}',
-            f'关键字列表\n当前模式: {"黑名单" if rule.add_mode == AddMode.BLACKLIST else "白名单"}\n规则: 来自 {source_chat.name}'
+            lambda i, kw: format_keyword_item(i, kw, scope == 'all'),
+            title
         )
 
     finally:
@@ -541,6 +566,7 @@ async def handle_remove_command(event, command, parts):
     """处理 remove_keyword 和 remove_replace 命令"""
     message_text = event.message.text
     logger.info(f"收到原始消息: {message_text}")
+    scope_flag = None  # None 表示沿用规则当前的关键字添加模式
 
     # 如果是替换规则，保持原来的 ID 删除方式
     if command == 'remove_replace':
@@ -558,12 +584,25 @@ async def handle_remove_command(event, command, parts):
     elif command in ['remove_keyword_by_id', 'rkbi']:  # 添加按ID删除关键字的处理
         if len(parts) < 2:
             await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
-            await reply_and_delete(event,f'用法: /{command} <ID1> [ID2] [ID3] ...\n例如: /{command} 1 2 3')
+            await reply_and_delete(event,f'用法: /{command} [-a] <ID1> [ID2] [ID3] ...\n-a 表示序号取自"白名单+黑名单"合并列表\n例如: /{command} -a 1 2 3')
+            return
+
+        # 允许在参数开头用 -w/-b/-a 指定序号所依据的列表
+        id_args = []
+        for x in parts[1:]:
+            key = x.lower()
+            if key in SCOPE_FLAGS and scope_flag is None:
+                scope_flag = SCOPE_FLAGS[key]
+            else:
+                id_args.append(x)
+        if not id_args:
+            await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
+            await reply_and_delete(event,'请提供要删除的关键字序号')
             return
 
         try:
-            ids_to_remove = [int(x) for x in parts[1:]]
-            logger.info(f"准备按ID删除关键字: {ids_to_remove}")
+            ids_to_remove = [int(x) for x in id_args]
+            logger.info(f"准备按ID删除关键字: {ids_to_remove}, 作用域: {scope_flag}")
         except ValueError:
             await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
             await reply_and_delete(event,'ID必须是数字')
@@ -576,18 +615,13 @@ async def handle_remove_command(event, command, parts):
 
         # 分离命令和参数部分
         _, args_text = message_text.split(None, 1)
+        flag, args_text = pop_scope_flag(args_text)
+        scope_flag = scope_flag or flag
         logger.info(f"分离出的参数部分: {args_text}")
 
-        try:
-            # 使用 shlex 来正确处理带引号的参数
-            logger.info("开始使用 shlex 解析参数")
-            keywords_to_remove = shlex.split(args_text)
-            logger.info(f"shlex 解析结果: {keywords_to_remove}")
-        except ValueError as e:
-            logger.error(f"shlex 解析出错: {str(e)}")
-            await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
-            await reply_and_delete(event,'参数格式错误：请确保引号正确配对')
-            return
+        # 与添加保持一致：支持成对引号、换行，且不吞掉反斜杠
+        keywords_to_remove = split_keyword_args(args_text)
+        logger.info(f"解析结果: {keywords_to_remove}")
 
         if not keywords_to_remove:
             await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
@@ -604,8 +638,9 @@ async def handle_remove_command(event, command, parts):
             return
 
         rule, source_chat = rule_info
-        rule_mode = "blacklist" if rule.add_mode == AddMode.BLACKLIST else "whitelist"
-        mode_name = "黑名单" if rule.add_mode == AddMode.BLACKLIST else "白名单"
+        rule_mode = scope_flag or (
+            "blacklist" if rule.add_mode == AddMode.BLACKLIST else "whitelist")
+        mode_name = scope_name(rule_mode)
 
         db_ops = await get_db_ops()
         if command == 'remove_keyword':
@@ -632,7 +667,7 @@ async def handle_remove_command(event, command, parts):
             
             if removed_indices:
                 # 使用db_ops删除关键字（支持同步功能）
-                await db_ops.delete_keywords(session, rule.id, removed_indices)
+                await db_ops.delete_keywords(session, rule.id, removed_indices, rule_mode)
                 session.commit()
                 logger.info(f"成功删除 {removed_count} 个关键字")
             
@@ -673,7 +708,7 @@ async def handle_remove_command(event, command, parts):
                 removed_keywords.append(items[id - 1].keyword)
                 
             # 使用db_ops删除关键字（支持同步功能）
-            removed_count, _ = await db_ops.delete_keywords(session, rule.id, valid_ids)
+            removed_count, _ = await db_ops.delete_keywords(session, rule.id, valid_ids, rule_mode)
             session.commit()
             logger.info(f"成功删除 {removed_count} 个关键字")
 
@@ -792,6 +827,8 @@ async def handle_help_command(event, command):
         "**转发规则管理**\n"
         "/copy_rule(/cr)  <源规则ID> [目标规则ID] - 复制指定规则的所有设置到当前规则或目标规则ID\n"
         "/list_rule(/lr) - 列出所有转发规则\n"
+        "/list_chat(/lc) [页码] - 列出所有绑定的群/频道及关键字统计\n"
+        "/test_regex(/tr) <正则>换行<测试文本> - 校验正则是否写错、是否命中\n"
         "/delete_rule(/dr) <规则ID> [规则ID] [规则ID] ... - 删除指定规则\n\n"
 
         "**关键字管理**\n"
@@ -799,7 +836,7 @@ async def handle_help_command(event, command):
         "/add_regex(/ar) <正则表达式> [正则表达式] [正则表达式] ... - 添加正则表达式\n"
         "/add_all(/aa) <关键字> [关键字] [关键字] ... - 添加普通关键字到当前频道绑定的所有规则\n"
         "/add_regex_all(/ara) <正则表达式> [正则表达式] [正则表达式] ... - 添加正则表达式到所有规则\n"
-        "/list_keyword(/lk) - 列出所有关键字\n"
+        "/list_keyword(/lk) - 列出当前模式关键字；-a 同时列出白名单和黑名单\n"
         "/remove_keyword(/rk) <关键词1> [\"关 键 字\"] [\'关 键 字\'] ... - 删除关键字\n"
         "/remove_keyword_by_id(/rkbi) <ID> [ID] [ID] ... - 按ID删除关键字\n"
         "/remove_all_keyword(/rak) [关键字] [\"关 键 字\"] [\'关 键 字\'] ... - 删除当前频道绑定的所有规则的指定关键字\n"
@@ -980,6 +1017,8 @@ async def handle_import_command(event, command):
                     # 处理关键字导入
                     success_count = 0
                     duplicate_count = 0
+                    invalid_count = 0
+                    invalid_sample = None
                     is_regex = (command == 'import_regex_keyword')
                     for i, line in enumerate(lines, 1):
                         try:
@@ -991,9 +1030,18 @@ async def handle_import_command(event, command):
                             if flag_str not in ('0', '1'):
                                 raise ValueError("标志值必须为 0 或 1")
                             is_blacklist = (flag_str == '1')  # 转换为布尔值
-                            keyword = ' '.join(parts[:-1])  # 前面的部分组合为关键字
+                            # 与 /add 一致：丢掉包裹用的引号，保留反斜杠
+                            kw_parts = split_keyword_args(' '.join(parts[:-1]))
+                            keyword = kw_parts[0] if kw_parts else ''
                             if not keyword:
                                 raise ValueError("关键字为空")
+                            if is_regex:
+                                ok, err, hint = check_regex_pattern(keyword)
+                                if not ok:
+                                    invalid_count += 1
+                                    if invalid_sample is None:
+                                        invalid_sample = (keyword, err, hint)
+                                    continue
                             # 检查是否已存在相同的关键字
                             existing = session.query(Keyword).filter_by(
                                 rule_id=rule.id,
@@ -1024,6 +1072,12 @@ async def handle_import_command(event, command):
                     result_text = f'成功导入 {success_count} 个{keyword_type}'
                     if duplicate_count > 0:
                         result_text += f'\n跳过重复: {duplicate_count} 个'
+                    if invalid_count:
+                        result_text += f'\n⚠️ 跳过无效正则: {invalid_count} 个'
+                        if invalid_sample:
+                            result_text += f'\n例如: {invalid_sample[0]}\n   错误: {invalid_sample[1]}'
+                            if invalid_sample[2]:
+                                result_text += f'\n   提示: {invalid_sample[2]}'
                     result_text += f'\n规则: 来自 {source_chat.name}'
                     await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
                     await reply_and_delete(event,result_text)
@@ -1873,31 +1927,26 @@ async def handle_add_all_command(event, command, parts):
     _, args_text = message_text.split(None, 1)
     logger.info(f"分离出的参数部分: {args_text}")
 
-    keywords = []
-    if command == 'add_all':
-        try:
-            # 使用 shlex 来正确处理带引号的参数
-            logger.info("开始使用 shlex 解析参数")
-            keywords = shlex.split(args_text)
-            logger.info(f"shlex 解析结果: {keywords}")
-        except ValueError as e:
-            logger.error(f"shlex 解析出错: {str(e)}")
-            # 处理未闭合的引号等错误
-            await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
-            await reply_and_delete(event,'参数格式错误：请确保引号正确配对')
-            return
+    is_regex = command == 'add_regex_all'
+    scope_flag, args_text = pop_scope_flag(args_text)
+    if scope_flag == 'all':
+        await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
+        await reply_and_delete(event,'批量添加时 -a 无意义，请使用 -w(白名单) 或 -b(黑名单)')
+        return
+
+    raw_keywords = split_keyword_args(args_text)
+    invalid = []
+    if is_regex:
+        keywords, invalid = validate_patterns(raw_keywords)
+        logger.info(f"add_regex_all 校验结果: 合法 {len(keywords)} 条，非法 {len(invalid)} 条")
     else:
-        # add_regex_all 命令使用简单分割，保持正则表达式的原始形式
-        if len(args_text.split()) > 0:
-            keywords = args_text.split()
-        else:
-            keywords = [args_text]
-        logger.info(f"add_regex_all 命令，使用原始参数: {keywords}")
+        keywords = raw_keywords
 
     if not keywords:
-        logger.warning("没有提供任何关键字")
+        logger.warning("没有提供任何有效关键字")
         await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
-        await reply_and_delete(event,'请提供至少一个关键字')
+        tip = formats_invalid_reply(invalid) if invalid else '请提供至少一个关键字'
+        await reply_and_delete(event, tip)
         return
 
     session = get_session()
@@ -1916,27 +1965,39 @@ async def handle_add_all_command(event, command, parts):
         # 为每个规则添加关键字
         success_count = 0
         duplicate_count = 0
+        touched_rules = 0
         for rule in rules:
+            # 未显式指定 -w/-b 时，按各规则自己的"关键字添加模式"落库，
+            # 避免出现"正则写进了黑名单但规则是白名单模式"导致永远不生效
+            scope = scope_flag or ('blacklist' if rule.add_mode == AddMode.BLACKLIST else 'whitelist')
             # 使用 add_keywords 添加关键字
             s_count, d_count = await db_ops.add_keywords(
                 session,
                 rule.id,
                 keywords,
-                is_regex=(command == 'add_regex_all'),
-                is_blacklist=(current_rule.add_mode == AddMode.BLACKLIST)
+                is_regex=is_regex,
+                is_blacklist=(scope == 'blacklist')
             )
             success_count += s_count
             duplicate_count += d_count
+            if s_count:
+                touched_rules += 1
 
         session.commit()
 
         # 构建回复消息
         keyword_type = "正则表达式" if command == "add_regex_all" else "关键字"
         keywords_text = '\n'.join(f'- {k}' for k in keywords)
-        result_text = f'已添加 {success_count} 个{keyword_type}\n'
+        scope_text = '' if scope_flag else '（按各规则的添加模式分配）'
+        if scope_flag:
+            scope_text = f'{"白名单" if scope_flag == "whitelist" else "黑名单"}'
+        result_text = f'已向 {touched_rules} 条规则添加 {success_count} 个{keyword_type} {scope_text}\n'
         if duplicate_count > 0:
             result_text += f'跳过重复: {duplicate_count} 个\n'
+        result_text += formats_invalid_reply(invalid)
         result_text += f'关键字列表:\n{keywords_text}'
+        if is_regex:
+            result_text += '\n提示: 正则不要加引号，(?i)/(?s) 等标志必须写在最开头'
 
         logger.info(f"发送回复消息: {result_text}")
         await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
@@ -2107,6 +2168,141 @@ async def handle_list_rule_command(event, command, parts):
         await reply_and_delete(event,'获取规则列表时发生错误，请检查日志')
     finally:
         session.close()
+
+def build_paging_buttons(prefix, page, total_pages):
+    """通用的上一页/下一页按钮"""
+    row = []
+    row.append(Button.inline('⬅️ 上一页', f'{prefix}:{page-1}') if page > 1 else Button.inline('⬅️', 'noop'))
+    row.append(Button.inline(f'{page}/{total_pages}', 'noop'))
+    row.append(Button.inline('下一页 ➡️', f'{prefix}:{page+1}') if page < total_pages else Button.inline('➡️', 'noop'))
+    return [row]
+
+
+async def build_chat_list_text(session, page=1, per_page=10):
+    """生成"所有绑定群"列表文本（按源群分组，含规则数/关键字数/过滤模式）"""
+    from models.models import Chat
+
+    source_ids = [row[0] for row in session.query(ForwardRule.source_chat_id).distinct().all()]
+    total_chats = len(source_ids)
+    total_rules = session.query(ForwardRule).count()
+    target_chats = session.query(ForwardRule.target_chat_id).distinct().count()
+    total_pages = max(1, (total_chats + per_page - 1) // per_page)
+    page = min(max(1, page), total_pages)
+
+    if not total_chats:
+        return '还没有绑定任何群/频道\n使用 /bind <源聊天链接或名称> 开始绑定', 1, 1
+
+    chats = session.query(Chat).filter(Chat.id.in_(source_ids))\
+        .order_by(Chat.id).offset((page - 1) * per_page).limit(per_page).all()
+    # current_add_id 挂在"目标群"上，记录的是当前选中的源群
+    selected = {c.current_add_id for c in session.query(Chat).filter(
+        Chat.current_add_id.isnot(None), Chat.current_add_id != '').all()}
+
+    lines = [
+        f'🔗 绑定群列表 (第{page}/{total_pages}页)',
+        f'源群 {total_chats} 个 | 目标群 {target_chats} 个 | 转发规则 {total_rules} 条\n'
+    ]
+
+    for idx, chat in enumerate(chats, start=(page - 1) * per_page + 1):
+        rules = session.query(ForwardRule).filter(ForwardRule.source_chat_id == chat.id)\
+            .order_by(ForwardRule.id).all()
+        white = black = regex_cnt = 0
+        for r in rules:
+            for kw in r.keywords:
+                if kw.is_blacklist:
+                    black += 1
+                else:
+                    white += 1
+                if kw.is_regex:
+                    regex_cnt += 1
+        mode_names = '、'.join(sorted({r.forward_mode.value for r in rules}))
+        enabled = sum(1 for r in rules if r.enable_rule)
+        current = ' ✅已选中' if chat.telegram_chat_id in selected else ''
+        lines.append(
+            f'<b>{idx}. {chat.name}</b>{current}\n'
+            f'<blockquote>ID: <code>{chat.telegram_chat_id}</code>\n'
+            f'规则: {len(rules)} 条（启用 {enabled}） | 过滤模式: {mode_names or "-"}\n'
+            f'关键字: 白 {white} / 黑 {black}（其中正则 {regex_cnt}）\n'
+            + '、'.join(
+                f'→ {r.target_chat.name} (规则{r.id}{"⛔" if not r.enable_rule else ""})'
+                for r in rules) + '</blockquote>'
+        )
+
+    lines.append('\n/detail: /list_rule 看规则明细，/settings 管理规则，/switch 切换当前源群')
+    return '\n'.join(lines), total_pages, page
+
+
+async def handle_list_chat_command(event, command, parts):
+    """处理 list_chat 命令：列出所有绑定的群/频道"""
+    session = get_session()
+    try:
+        page = 1
+        if len(parts) > 1:
+            if not parts[1].isdigit():
+                await reply_and_delete(event, '页码必须是数字')
+                return
+            page = int(parts[1])
+
+        text, total_pages, page = await build_chat_list_text(session, page)
+        await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
+        buttons = build_paging_buttons('page_chat', page, total_pages) if total_pages > 1 else None
+        await reply_and_delete(event, text, -1, buttons=buttons, parse_mode='html')
+    except Exception as e:
+        logger.error(f'列出绑定群时出错: {str(e)}\n{traceback.format_exc()}')
+        await reply_and_delete(event, '获取绑定列表失败，请检查日志')
+    finally:
+        session.close()
+
+
+async def handle_test_regex_command(event, command, parts):
+    """处理 test_regex 命令：第一行是正则，其余是被测试文本
+
+    用法:
+        /test_regex -b
+        (?is)9.*[0-9]
+        50灰度9.45破改版
+    """
+    message_text = (event.message.text or '').strip(ZERO_WIDTH_CHARS + ' \r\n')
+    lines = message_text.splitlines()
+    # 第一行去掉命令本身，剩下的就是正则（可以多行）
+    first_line = lines[0].split(None, 1)[1] if len(lines[0].split(None, 1)) > 1 else ''
+    scope_flag, first_line = pop_scope_flag(first_line)
+    tail = '\n'.join(lines[1:])
+    if not first_line.strip():
+        # 标记单独占一行：/test_regex -b<换行>(?i)abc<换行>测试文本
+        tail_lines = tail.splitlines()
+        first_line = tail_lines[0] if tail_lines else ''
+        tail = '\n'.join(tail_lines[1:])
+    patterns = split_keyword_args(first_line)
+    body = tail.strip(ZERO_WIDTH_CHARS + ' \r\n')
+
+    if not patterns or not body:
+        await reply_and_delete(event,
+            '用法（第一行写正则，从第二行起写待测文本）:\n'
+            '/test_regex (?is)9.*[0-9]\n50灰度9.45破改版\n\n'
+            '-w / -b 表示按白名单/黑名单语义判断是否放行', -1)
+        return
+
+    lines = []
+    for pattern in patterns:
+        ok, err, hint = check_regex_pattern(pattern)
+        if not ok:
+            lines.append(f'❌ 正则无效: {pattern}\n   错误: {err}' + (f'\n   提示: {hint}' if hint else ''))
+            continue
+        compiled = re.compile(pattern)
+        matched = [m.group(0) for m in compiled.finditer(body)][:5]
+        lines.append(
+            f'✅ 正则有效: {pattern}\n'
+            f'   命中: {"是" if matched else "否"}{f" → {matched}" if matched else ""}\n'
+            f'   该条为{"黑名单" if (scope_flag or "blacklist") == "blacklist" else "白名单"}时: '
+            + ('🚫 消息会被拦截（不转发）' if (scope_flag or 'blacklist') == 'blacklist' and matched
+               else ('⚠️ 消息不会命中（仍会转发）' if (scope_flag or 'blacklist') == 'blacklist'
+                     else ('✅ 消息会被放行（转发）' if matched else '🚫 白名单未命中（不转发）')))
+        )
+
+    await async_delete_user_message(event.client, event.message.chat_id, event.message.id, 0)
+    await reply_and_delete(event, '\n'.join(lines), -1)
+
 
 async def handle_delete_rule_command(event, command, parts):
     """处理 delete_rule 命令"""
